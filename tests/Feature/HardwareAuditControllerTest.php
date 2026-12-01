@@ -11,6 +11,7 @@ use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Session;
+use Illuminate\Testing\TestResponse;
 use Spatie\Permission\Models\Permission;
 use Tests\Support\Concerns\InteractsWithTestSetup;
 use Tests\TestCase;
@@ -527,6 +528,131 @@ class HardwareAuditControllerTest extends TestCase
         $this->apiGet("/api/hardware/{$this->hardware->id}/audits/export?date_to=garbage", $token)
             ->assertStatus(422)
             ->assertJsonValidationErrors('date_to');
+    }
+
+    // ──────────────────────────────────────────────
+    // #2054: date_to is day-based (whole calendar day)
+    // ──────────────────────────────────────────────
+
+    /**
+     * Seed one audit row per explicit timestamp for the fixture hardware.
+     *
+     * `created_at` is not fillable, so rows go in through the query builder
+     * (same shape as HardwareAuditsExportTest::storedAuditAt()).
+     *
+     * @param  array<string, string>  $times  label => `Y-m-d H:i:s`
+     * @return array<string, int>
+     */
+    private function seedAuditsAt(array $times): array
+    {
+        $ids = [];
+
+        foreach ($times as $label => $createdAt) {
+            $ids[$label] = HardwareAudit::insertGetId([
+                'hardware_id' => $this->hardware->id,
+                'action' => 'updated',
+                'changes' => json_encode(
+                    [['field' => 'cpu', 'old' => 'Intel i5', 'new' => 'Intel i7']],
+                    JSON_UNESCAPED_UNICODE
+                ),
+                'source' => 'web',
+                'created_at' => $createdAt,
+                'updated_at' => $createdAt,
+            ]);
+        }
+
+        return $ids;
+    }
+
+    /**
+     * @return array<string, int>
+     */
+    private function seedDayBoundaryAudits(): array
+    {
+        return $this->seedAuditsAt([
+            'start_of_day' => '2026-02-08 00:00:00',
+            'midday' => '2026-02-08 12:00:00',
+            'end_of_day' => '2026-02-08 23:59:59',
+            'next_day' => '2026-02-09 00:00:00',
+        ]);
+    }
+
+    /**
+     * Read the downloaded CSV body, dropping the headings row.
+     *
+     * @return list<list<string|null>>
+     */
+    private function downloadedCsvRows(TestResponse $response): array
+    {
+        $path = $response->baseResponse->getFile()->getPathname();
+        $handle = fopen($path, 'rb');
+        $this->assertNotFalse($handle, 'Could not open the downloaded CSV.');
+
+        $rows = [];
+        while (($row = fgetcsv($handle)) !== false) {
+            $rows[] = $row;
+        }
+        fclose($handle);
+
+        array_shift($rows); // headings
+
+        return array_values($rows);
+    }
+
+    public function test_index_date_to_includes_the_whole_to_day(): void
+    {
+        $ids = $this->seedDayBoundaryAudits();
+
+        $token = $this->createTokenForUser($this->user, ['hardware:read']);
+        $response = $this->apiGet("/api/hardware/{$this->hardware->id}/audits?date_to=2026-02-08", $token);
+
+        $response->assertStatus(200);
+        $returned = array_column($response->json('data'), 'id');
+
+        $this->assertSame(3, $response->json('meta.total'));
+        $this->assertEqualsCanonicalizing(
+            [$ids['start_of_day'], $ids['midday'], $ids['end_of_day']],
+            $returned
+        );
+        $this->assertNotContains($ids['next_day'], $returned);
+    }
+
+    public function test_export_date_to_includes_the_whole_to_day(): void
+    {
+        $ids = $this->seedDayBoundaryAudits();
+
+        $token = $this->createTokenForUser($this->user, ['hardware:read']);
+        $response = $this->apiGet(
+            "/api/hardware/{$this->hardware->id}/audits/export?format=csv&date_to=2026-02-08",
+            $token
+        );
+
+        $response->assertStatus(200);
+
+        $rows = $this->downloadedCsvRows($response);
+        $exportedIds = array_map(fn (array $row): int => (int) $row[0], $rows);
+
+        $this->assertCount(3, $rows);
+        $this->assertEqualsCanonicalizing(
+            [$ids['start_of_day'], $ids['midday'], $ids['end_of_day']],
+            $exportedIds
+        );
+        $this->assertNotContains($ids['next_day'], $exportedIds);
+    }
+
+    public function test_index_date_from_still_starts_at_midnight_of_the_from_day(): void
+    {
+        $ids = $this->seedDayBoundaryAudits();
+        $previousDay = $this->seedAuditsAt(['previous_day' => '2026-02-07 23:59:59'])['previous_day'];
+
+        $token = $this->createTokenForUser($this->user, ['hardware:read']);
+        $response = $this->apiGet("/api/hardware/{$this->hardware->id}/audits?date_from=2026-02-08", $token);
+
+        $response->assertStatus(200);
+        $returned = array_column($response->json('data'), 'id');
+
+        $this->assertContains($ids['start_of_day'], $returned);
+        $this->assertNotContains($previousDay, $returned);
     }
 
     // ──────────────────────────────────────────────

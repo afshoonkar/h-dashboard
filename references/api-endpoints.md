@@ -79,6 +79,7 @@ Unified field-level audit trail (merged with the old `/history` system; `hardwar
 - `per_page` (max 50), `page`
 - `field` (filter by changed field), `user_id`, `date_from`, `date_to`
 - `action` (created/updated/deleted/bulk_mark/bulk_delete/rollback), `source` (web/api/import/bulk)
+- `date_from` / `date_to` take Gregorian/ISO dates (`Y-m-d`) and are **day-based**: `date_from` starts at `00:00:00` of that day and `date_to` includes the whole day through `23:59:59` (#2054); the export endpoint applies the same filters.
 
 **Response:** Paginated audits with user info (n_code, name), source, ISO + Jalali timestamps, and field-level changes.
 
