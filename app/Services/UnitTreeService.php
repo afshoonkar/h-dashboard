@@ -48,6 +48,20 @@ class UnitTreeService
     private const MIN_SEARCH_LENGTH = 2;
 
     /**
+     * Upper bound on the units `search()` reveals (#2050).
+     *
+     * The tree is NOT filtered by the search — `matchIds` only decides which
+     * nodes are highlighted/opened — so this cap hides no unit from the user;
+     * it bounds what one keystroke hydrates (a unit + its `unitType` + up to
+     * six parents, then an ancestor walk and a children batch per match).
+     *
+     * Public so the `unit.tree` component can flag truncation without
+     * duplicating the number. Same value as the units chart's
+     * `SEARCH_MATCH_LIMIT`; keep the two in step if either moves.
+     */
+    public const SEARCH_LIMIT = 50;
+
+    /**
      * The roots of an access-scoped tree: accessible units whose parent is
      * either absent or OUTSIDE the scope.
      *
@@ -205,6 +219,10 @@ class UnitTreeService
      * `units` is small (834 rows on the reference DB), so a sequential scan is
      * the right plan; the win is that the fold is no longer evaluated per row.
      *
+     * At most `SEARCH_LIMIT` matches come back, ordered by id: without a
+     * LIMIT every keystroke hydrated every match with its eager chain (#2050),
+     * and without an ORDER BY Postgres returns an arbitrary subset.
+     *
      * @param  array<int>  $accessibleIds
      * @return Collection<int, Unit>
      */
@@ -225,6 +243,8 @@ class UnitTreeService
                 $query->whereIn('id', $accessibleIds);
                 $query->where('name_folded', 'LIKE', "%{$folded}%");
             })
+            ->orderBy('id')
+            ->limit(self::SEARCH_LIMIT)
             ->get();
     }
 

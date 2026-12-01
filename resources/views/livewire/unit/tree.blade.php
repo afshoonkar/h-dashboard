@@ -68,6 +68,13 @@ return new class extends Component
     public string $search = '';
 
     /**
+     * True when the last search hit `UnitTreeService::SEARCH_LIMIT`, i.e. the
+     * highlighted/opened set is a prefix of the real matches (#2050). The tree
+     * itself is never filtered, so this only drives a hint — never a hide.
+     */
+    public bool $searchTruncated = false;
+
+    /**
      * Units matched by the current search (id => true). Nodes highlight from
      * THIS set instead of re-deriving a match against the raw term, so the
      * highlight and the search can never disagree about what matched.
@@ -351,9 +358,15 @@ return new class extends Component
         $this->expanded = [];
         $this->lazyChildren = [];
         $this->matchIds = [];
+        $this->searchTruncated = false;
 
         $accessibleIds = $this->accessibleIds();
         $matches = app(UnitTreeService::class)->search($this->search, $accessibleIds);
+
+        // The service caps its result (#2050): at the cap the revealed set may
+        // be a prefix, so tell the user to narrow the term. Under the cap the
+        // whole match set is revealed, and the hint must not appear.
+        $this->searchTruncated = $matches->count() >= UnitTreeService::SEARCH_LIMIT;
 
         if ($matches->isEmpty()) {
             return;
@@ -458,6 +471,14 @@ return new class extends Component
             class="btn-ghost btn-sm"
         />
     </div>
+
+    {{-- The cap limits what is HIGHLIGHTED, not what the tree shows (#2050):
+         every unit still renders, so the wording must not claim a cut-off list. --}}
+    @if ($searchTruncated)
+        <div class="mb-4 text-xs text-warning" role="status">
+            {{ \App\Services\UnitTreeService::SEARCH_LIMIT }} نتیجهٔ اول برجسته شد؛ عبارت دقیق‌تری بجویید.
+        </div>
+    @endif
 
     <x-card shadow>
         <div class="tree-container text-right" dir="rtl">

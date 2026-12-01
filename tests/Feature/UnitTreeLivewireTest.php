@@ -6,6 +6,7 @@ use App\Models\Person;
 use App\Models\Unit;
 use App\Models\User;
 use App\Services\AccessService;
+use App\Services\UnitTreeService;
 use Database\Seeders\PermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -428,6 +429,62 @@ class UnitTreeLivewireTest extends TestCase
             ->set('search', 'کاملا بیرونی');
 
         $this->assertNotContains($outsider->id, array_map('intval', $component->get('expanded')));
+    }
+
+    // ==================== Issue #2050: search result cap ====================
+
+    public function test_search_at_the_cap_shows_the_truncation_hint(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['view_hr_dashboard']);
+        $this->actingAs($user);
+
+        // More matches than the service reveals: the highlight/open set is a
+        // prefix, so the user must be told to narrow the term.
+        for ($i = 0; $i < UnitTreeService::SEARCH_LIMIT + 10; $i++) {
+            Unit::create(['name' => "برگ انبوه {$i}", 'parent_id' => $unit->id]);
+        }
+
+        $component = Livewire::test('unit.tree')
+            ->set('search', 'برگ انبوه');
+
+        $this->assertTrue($component->get('searchTruncated'));
+
+        // The wording must not claim a truncated LIST — the tree is not
+        // filtered, only the highlighted set is capped.
+        $component->assertSee('برجسته شد')
+            ->assertSee('دقیق‌تری بجویید');
+    }
+
+    public function test_search_under_the_cap_shows_no_truncation_hint(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['view_hr_dashboard']);
+        $this->actingAs($user);
+
+        Unit::create(['name' => 'برگ تنها', 'parent_id' => $unit->id]);
+
+        $component = Livewire::test('unit.tree')
+            ->set('search', 'برگ تنها');
+
+        $this->assertFalse($component->get('searchTruncated'));
+        $component->assertDontSee('برجسته شد');
+    }
+
+    public function test_clearing_the_search_clears_the_truncation_hint(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['view_hr_dashboard']);
+        $this->actingAs($user);
+
+        for ($i = 0; $i < UnitTreeService::SEARCH_LIMIT + 10; $i++) {
+            Unit::create(['name' => "برگ انبوه {$i}", 'parent_id' => $unit->id]);
+        }
+
+        $component = Livewire::test('unit.tree')
+            ->set('search', 'برگ انبوه')
+            ->assertSet('searchTruncated', true);
+
+        $component->set('search', '')
+            ->assertSet('searchTruncated', false)
+            ->assertDontSee('برجسته شد');
     }
 
     public function test_visible_unexpanded_nodes_do_not_each_query_for_children(): void

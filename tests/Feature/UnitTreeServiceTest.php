@@ -215,6 +215,55 @@ test('search matches a two-character term', function () {
     expect($matches->pluck('name')->all())->toContain('میانی');
 });
 
+test('search caps a broad match set at SEARCH_LIMIT in id order', function () {
+    // Out-of-scope matches share the term: the cap must apply AFTER the scope
+    // predicate, so an outsider must never consume one of the 50 slots.
+    $outside = [];
+
+    for ($i = 0; $i < 5; $i++) {
+        $outside[] = Unit::create(['name' => "واحد سقف بیرونی {$i}"])->id;
+    }
+
+    $inside = [];
+
+    for ($i = 0; $i < 60; $i++) {
+        $inside[] = Unit::create([
+            'name' => "واحد سقف داخلی {$i}",
+            'parent_id' => $this->root->id,
+        ])->id;
+    }
+
+    $ids = Unit::descendantIds($this->root->id)->toArray();
+
+    $matches = app(UnitTreeService::class)->search('واحد سقف', $ids);
+
+    // Exactly the cap, in id order — the deterministic prefix `orderBy('id')`
+    // promises (an unordered LIMIT returns an arbitrary subset and the test
+    // would flake).
+    expect($matches)->toHaveCount(UnitTreeService::SEARCH_LIMIT)
+        ->and($matches->pluck('id')->all())
+        ->toBe(array_slice($inside, 0, UnitTreeService::SEARCH_LIMIT));
+
+    // Scope still holds: no out-of-scope unit rides along with the cap.
+    expect(array_intersect($outside, $matches->pluck('id')->all()))->toBeEmpty();
+});
+
+test('search returns every match when the set is under the cap', function () {
+    $created = [];
+
+    for ($i = 0; $i < 3; $i++) {
+        $created[] = Unit::create([
+            'name' => "واحد اندک {$i}",
+            'parent_id' => $this->root->id,
+        ])->id;
+    }
+
+    $ids = Unit::descendantIds($this->root->id)->toArray();
+
+    expect(app(UnitTreeService::class)->search('واحد اندک', $ids)->pluck('id')->all())
+        ->toBe($created);
+});
+
 test('ancestorChain returns the full root to unit chain', function () {
     $ids = Unit::descendantIds($this->root->id)->toArray();
 
