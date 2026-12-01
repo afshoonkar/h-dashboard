@@ -9,6 +9,7 @@ use Database\Seeders\PermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
 use Livewire\Livewire;
+use Spatie\Permission\Models\Role;
 use Tests\Support\Concerns\InteractsWithTestSetup;
 use Tests\TestCase;
 
@@ -80,7 +81,72 @@ test('dashboard shows empty-scope message when no unit is accessible', function 
         ->assertStatus(200)
         ->assertSee('واحدی برای نمایش انتخاب نشده')
         ->assertSet('totalPersons', 0)
-        ->assertSet('totalTickets', 0);
+        ->assertSet('totalTickets', 0)
+        // #2053: an empty scope must render zero users, never the org total
+        // (the fixture already holds two accounts org-wide).
+        ->assertSet('totalUsers', 0)
+        ->assertSet('totalRoles', 0);
+});
+
+test('dashboard user card counts only accounts inside the accessible units', function () {
+    // Org-wide there are three accounts: the fixture user, one whose linked
+    // person sits in a foreign unit, and one that is only a member of that
+    // unit. The card must read 1 — the scoped count — not 3 (#2053).
+    $foreignUnit = Unit::create(['name' => 'واحد بیرونی']);
+
+    Person::create([
+        'n_code' => '4444444444',
+        'f_name' => 'بیرونی',
+        'l_name' => 'پرسنلی',
+        'u_id' => $foreignUnit->id,
+        's_id' => 1,
+        't_id' => 1,
+        'e_id' => 1,
+        'r_id' => 1,
+    ]);
+    User::factory()->create(['n_code' => '4444444444']);
+
+    $foreignMember = User::factory()->create(['n_code' => '5555555555']);
+    // The factory parks a new person in the first unit; move it out of scope
+    // so only the `user_units` branch could match, and point that elsewhere.
+    Person::where('n_code', '5555555555')->update(['u_id' => $foreignUnit->id]);
+    $foreignMember->units()->attach($foreignUnit->id, ['role' => 'staff', 'is_primary' => true]);
+
+    $this->actingAs($this->user);
+
+    Livewire::test('dashboard')->assertSet('totalUsers', 1);
+});
+
+test('dashboard user card excludes soft-deleted accounts', function () {
+    $trashed = User::factory()->create(['n_code' => '6666666666']);
+    $trashed->delete();
+
+    $this->actingAs($this->user);
+
+    // #2053: the card is a display count, not the #1057 audit access list —
+    // trashed accounts must not inflate it.
+    Livewire::test('dashboard')->assertSet('totalUsers', 1);
+});
+
+test('dashboard hides the roles card without manage_roles', function () {
+    $this->actingAs($this->user);
+
+    Livewire::test('dashboard')
+        ->assertDontSee('تعداد نقش‌های تعریف‌شده')
+        ->assertSet('totalRoles', 0);
+});
+
+test('dashboard shows the roles total to a manage_roles holder', function () {
+    // The permission already exists (PermissionSeeder); this change must not
+    // introduce a new one (#2053).
+    $this->user->givePermissionTo('manage_roles');
+    Role::create(['name' => 'custom', 'guard_name' => 'web']);
+
+    $this->actingAs($this->user);
+
+    Livewire::test('dashboard')
+        ->assertSee('تعداد نقش‌های تعریف‌شده')
+        ->assertSet('totalRoles', Role::count());
 });
 
 test('dashboard renders expected sections', function () {

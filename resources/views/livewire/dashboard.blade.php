@@ -87,15 +87,15 @@ return new class extends Component
         // Issue #1290: version lookup and key shape are the service's job.
         $cache = app(\App\Services\CacheInvalidationServiceInterface::class);
 
-        // Global stats (not scoped) — 1 query
-        $globalStats = $cache->remember('dashboard', 'global', function () {
-            return [
-                'totalUsers' => User::count(),
-                'totalRoles' => Role::count(),
-            ];
-        }, 5);
-        $this->totalUsers = $globalStats['totalUsers'];
-        $this->totalRoles = $globalStats['totalRoles'];
+        // Issue #2053: `roles` carries no unit column (Spatie teams is off), so
+        // the role count cannot be scoped. It is computed and gated only for
+        // `manage_roles` holders — the permission already exists (seeded); do
+        // not add a new one (canAny() is false for unknown permission names).
+        // Deliberately outside the scope cache: the value depends on the
+        // caller's permission, which the scope/uid key does not encode, so a
+        // grant or revoke must not return a stale total.
+        $canManageRoles = auth()->user()?->can('manage_roles') ?? false;
+        $this->totalRoles = $canManageRoles ? Role::count() : 0;
 
         // Scoped stats — consolidated with PostgreSQL FILTER
         // #1872: the empty-scope early return is gone. Persons/units/tickets
@@ -140,7 +140,22 @@ return new class extends Component
                   AND EXISTS (SELECT 1 FROM tickets WHERE task_id = t.id)
             ", array_merge($accessibleIds, [$userId]));
 
+            // Issue #2053: users in the caller's accessible units, using the
+            // dashboard's existing access-list predicate (person.u_id OR
+            // user_units, #849) so the card agrees with /users. The default
+            // SoftDeletes scope is deliberate — this is a DISPLAY count, not
+            // the #1057 audit access list, so trashed accounts are excluded.
+            // Each branch is an unconditional whereIn, so an empty scope
+            // compiles to `0 = 1` and yields 0, never the org total.
+            $totalUsers = User::query()
+                ->where(function ($query) use ($accessibleIds) {
+                    $query->whereHas('person', fn ($personQuery) => $personQuery->whereIn('u_id', $accessibleIds))
+                        ->orWhereHas('units', fn ($unitQuery) => $unitQuery->whereIn('units.id', $accessibleIds));
+                })
+                ->count();
+
             return [
+                'totalUsers' => (int) $totalUsers,
                 'totalPersons' => (int) ($row->total_persons ?? 0),
                 'totalUnits' => (int) ($row->total_units ?? 0),
                 'totalTickets' => (int) ($ticketRow->total_tickets ?? 0),
@@ -221,6 +236,7 @@ return new class extends Component
             ];
         }, 3, ['segment' => 'ticket_details']);
 
+        $this->totalUsers = $stats['totalUsers'];
         $this->totalPersons = $stats['totalPersons'];
         $this->totalUnits = $stats['totalUnits'];
         $this->totalTickets = $stats['totalTickets'];
@@ -423,13 +439,17 @@ return new class extends Component
             color="text-accent"
             description="تعداد کل واحدهای سازمانی"
         />
-        <x-stat
-            title="نقش‌ها"
-            value="{{ number_format($totalRoles) }}"
-            icon="o-key"
-            color="text-neutral"
-            description="تعداد نقش‌های تعریف‌شده"
-        />
+        {{-- Issue #2053: roles have no unit column, so the count cannot be
+             scoped — only manage_roles holders may see the org total. --}}
+        @can('manage_roles')
+            <x-stat
+                title="نقش‌ها"
+                value="{{ number_format($totalRoles) }}"
+                icon="o-key"
+                color="text-neutral"
+                description="تعداد نقش‌های تعریف‌شده"
+            />
+        @endcan
     </div>
 
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mb-6">
