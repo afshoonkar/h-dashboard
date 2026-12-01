@@ -62,6 +62,7 @@ class ScheduledJobInfrastructureTest extends TestCase
         $this->assertContains('maintenance:generate-due', $commands);
         $this->assertContains('data:archive', $commands);
         $this->assertContains('backup:prune-archives', $commands);
+        $this->assertContains('backup:create', $commands);
         $this->assertContains('imports:prune-sheets', $commands);
         $this->assertContains('sanctum:prune-expired', $commands);
         $this->assertContains('reports:generate-daily', $commands);
@@ -74,6 +75,16 @@ class ScheduledJobInfrastructureTest extends TestCase
         );
         $this->assertNotNull($prune, 'sanctum:prune-expired must be scheduled');
         $this->assertSame('30 5 * * *', $prune->expression);
+
+        // #2056: the daily backup runs at 02:00, before the 03:00 maintenance
+        // sweep, and its overlap lock is bounded (a crashed run must not hold
+        // it until the next night's start).
+        $backup = collect($events)->first(
+            fn ($event) => is_string($event->command) && str_contains($event->command, 'backup:create')
+        );
+        $this->assertNotNull($backup, 'backup:create must be scheduled');
+        $this->assertSame('0 2 * * *', $backup->expression);
+        $this->assertTrue($backup->withoutOverlapping, 'backup:create must not overlap itself');
 
         // zabbix:sync is now dispatched as SyncZabbixJob, not an artisan command
         $descriptions = array_map(fn ($event) => $event->description ?? '', $events);
@@ -98,9 +109,9 @@ class ScheduledJobInfrastructureTest extends TestCase
         $events = $this->app->make(Schedule::class)->events();
 
         $this->assertCount(
-            9,
+            10,
             $events,
-            'the schedule must keep exactly the nine registered items — zero means the wiring was dropped'
+            'the schedule must keep exactly the ten registered items — zero means the wiring was dropped'
         );
     }
 
@@ -117,6 +128,7 @@ class ScheduledJobInfrastructureTest extends TestCase
 
         $expected = [
             'maintenance:generate-due' => 60,
+            'backup:create' => 120,
             'data:archive' => 120,
             'activity:prune-null-actor' => 120,
             'sanctum:prune-expired' => 60,

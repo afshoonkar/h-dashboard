@@ -3,6 +3,7 @@
 use App\Exceptions\BackupValidationException;
 use App\Models\User;
 use App\Services\ActivityLogService;
+use App\Services\Backup\BackupRunStatus;
 use App\Services\Backup\RestoreService;
 use App\Support\Backup\RestoreResult;
 use App\Support\Backup\TableRegistry;
@@ -187,6 +188,29 @@ return new class extends Component
 
         return DB::table('users')->where('id', $user->id)->exists() ? $user->id : null;
     }
+
+    /**
+     * The latest scheduled-backup attempt (#2056), read from the marker the
+     * nightly command writes beside its archives.
+     *
+     * The page has no download or listing for these archives (owner decision
+     * 5) — this block exists so a MISSED or failed run is visible instead of
+     * silent.
+     *
+     * @return array{
+     *     last_attempt_at: string|null,
+     *     last_status: string|null,
+     *     last_success_at: string|null,
+     *     last_error: string|null,
+     *     last_archive: string|null,
+     *     last_rows: int|null,
+     *     consecutive_failures: int
+     * }
+     */
+    public function scheduledBackupStatus(): array
+    {
+        return app(BackupRunStatus::class)->read();
+    }
 }; ?>
 
 <div class="max-w-2xl mx-auto p-6" dir="rtl">
@@ -204,6 +228,54 @@ return new class extends Component
             دانلود با لینک انجام می‌شود و بازگردانی همیشه در یک تراکنش انجام می‌گیرد:
             اگر فایل ایرادی داشته باشد، هیچ تغییری در داده‌ها داده نمی‌شود.
         </p>
+
+        @php($scheduledBackup = $this->scheduledBackupStatus())
+        <div class="card bg-base-200 border border-base-300 mb-4" wire:key="scheduled-backup-status">
+            <div class="card-body p-4 gap-1">
+                <div class="flex items-center justify-between gap-2">
+                    <h3 class="font-bold">آخرین اجرای زمان‌بندی‌شده</h3>
+                    @if($scheduledBackup['last_status'] === 'success')
+                        <span class="badge badge-success badge-sm">موفق</span>
+                    @elseif($scheduledBackup['last_status'] === 'failure')
+                        <span class="badge badge-error badge-sm">
+                            ناموفق ({{ $scheduledBackup['consecutive_failures'] }} بار پیاپی)
+                        </span>
+                    @else
+                        <span class="badge badge-ghost badge-sm">هنوز اجرا نشده</span>
+                    @endif
+                </div>
+
+                <p class="text-sm opacity-70">
+                    بک‌آپ کامل هر روز ساعت ۰۲:۰۰ خودکار گرفته می‌شود و آخرین ۱۴ نسخه نگهداری می‌شود.
+                </p>
+
+                @if($scheduledBackup['last_attempt_at'])
+                    <p class="text-sm">
+                        آخرین تلاش:
+                        {{ jdate(\Illuminate\Support\Carbon::parse($scheduledBackup['last_attempt_at']))->format('Y/m/d H:i') }}
+                    </p>
+                @endif
+
+                @if($scheduledBackup['last_success_at'])
+                    <p class="text-sm">
+                        آخرین موفقیت:
+                        {{ jdate(\Illuminate\Support\Carbon::parse($scheduledBackup['last_success_at']))->format('Y/m/d H:i') }}
+                        @if($scheduledBackup['last_rows'] !== null)
+                            — {{ number_format($scheduledBackup['last_rows']) }} ردیف
+                        @endif
+                    </p>
+                @endif
+
+                @if($scheduledBackup['last_status'] === 'failure' && $scheduledBackup['last_error'])
+                    <p class="text-sm text-error whitespace-pre-wrap">خطا: {{ $scheduledBackup['last_error'] }}</p>
+                @endif
+
+                <p class="text-xs opacity-60">
+                    نسخه‌های زمان‌بندی‌شده فقط روی همین سرور ذخیره می‌شوند؛
+                    اگر هاست یا دیسک از دست برود، این نسخه‌ها هم از دست می‌روند.
+                </p>
+            </div>
+        </div>
 
         <h2 class="font-bold mb-2">بک‌آپ (دانلود)</h2>
 

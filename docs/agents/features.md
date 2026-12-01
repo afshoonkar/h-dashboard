@@ -252,7 +252,7 @@ The two retention jobs accept a `$unitIds` array; **empty resolves `AccessServic
 
 ## Scheduler & Console Commands
 
-**Eight commands plus one queued job** are scheduled in `bootstrap/app.php` via `->withSchedule(...)` — the Laravel 11+ skeleton style (#864, landed by PR #896). The previous home, `app/Console/Kernel.php`, was never bound (`withKernels()` binds the framework's base console kernel), so the schedule silently never ran; that file is deleted — do not recreate it. All app-owned commands take `--dry-run` (plus `--unit` for reports), except `cache:prune-stale` — since #981 it is an audit-only report and takes no options; `sanctum:prune-expired` is Sanctum's command and takes `--hours` (default 24):
+**Nine commands plus one queued job** are scheduled in `bootstrap/app.php` via `->withSchedule(...)` — the Laravel 11+ skeleton style (#864, landed by PR #896). The previous home, `app/Console/Kernel.php`, was never bound (`withKernels()` binds the framework's base console kernel), so the schedule silently never ran; that file is deleted — do not recreate it. All app-owned commands take `--dry-run` (plus `--unit` for reports), except `cache:prune-stale` — since #981 it is an audit-only report and takes no options; `sanctum:prune-expired` is Sanctum's command and takes `--hours` (default 24):
 
 | Scheduled item | Schedule |
 |---|---|
@@ -260,6 +260,7 @@ The two retention jobs accept a `$unitIds` array; **empty resolves `AccessServic
 | `maintenance:generate-due` | daily 03:00, `->withoutOverlapping(60)` |
 | `data:archive` | weekly (Mon 04:00), `->withoutOverlapping(120)` + in-command lock |
 | `activity:prune-null-actor` | weekly (Tue 04:00), `->withoutOverlapping(120)` |
+| `backup:create` | daily 02:00, `->withoutOverlapping(120)` + in-command lock |
 | `backup:prune-archives` | daily 05:00, `->withoutOverlapping(60)` |
 | `imports:prune-sheets` | daily 05:15, `->withoutOverlapping(60)` |
 | `sanctum:prune-expired` | daily 05:30, `->withoutOverlapping(60)` |
@@ -267,6 +268,8 @@ The two retention jobs accept a `$unitIds` array; **empty resolves `AccessServic
 | `SyncZabbixJob` (queued, **not** the `zabbix:sync` command) | `everyFiveMinutes()`, `->withoutOverlapping()` |
 
 **`activity:prune-null-actor` (#1809) deletes only `user_id IS NULL` rows older than 90 days** — the rows queue/scheduler paths, `logAs(null, …)` on restore and `ON DELETE SET NULL` write. `whereIn('user_id', …)` can never match NULL, so the archive job's window skipped them; scheduling that job org-wide instead would also delete user-owned logs older than 90 days and bypass the policy below. User-owned rows and `data:archive` are untouched, and null-actor rows past 90 days therefore no longer reach `activity_log_archives`. The delete is chunked and idempotent, so the command holds no in-command lock of its own; `withoutOverlapping(120)` is the execution guard.
+
+**Scheduled backups (#2056)**: `backup:create` writes a full archive to `storage/app/private/backup/scheduled/` — a SUBDIRECTORY, so the 05:00 `backup:prune-archives` sweep (which globs `backup-*` non-recursively) and the scheduled retention can never delete each other's archives. It keeps the latest **14** archives (`CreateBackup::KEEP_ARCHIVES`) through `BackupService::pruneScheduledArchives()`, which shares its candidate/deletion logic with the manual `pruneArchives()`; the `--days=1` window there remains leftover cleanup, not retention. The command takes `Cache::lock('command:backup:create', 2h)` so a manual run cannot race the scheduled one, and it writes `scheduled/status.json` (`BackupRunStatus`) after every attempt — the admin backup page shows that status/error, and two consecutive failures notify every admin via `NotificationService::send` with a streak-scoped `dedupeKey` that a successful run resets. **Local only**: there is no off-host copy (that stays with #958), so losing the host or its disk loses these archives too.
 
 **Lock expiry is explicit on the mutating commands (#1305)** — the `withoutOverlapping()` default of 1440 minutes is the entire interval of a daily run, so a crashed run would hold the lock right up to the next start. `data:archive` also takes `Cache::lock('command:data:archive', 6h)` inside `ArchiveOldRecords`, because the schedule lock is only read on the `Schedule::run()` path and a manual `php artisan data:archive` would otherwise race it. There is no `--force` flag: an emergency manual run releases the lock with `Cache::lock('command:data:archive', 1)->forceRelease()`.
 

@@ -64,6 +64,14 @@ return Application::configure(basePath: dirname(__DIR__))
         // them daily, between archival and report generation.
         $schedule->command('backup:prune-archives')->dailyAt('05:00')->withoutOverlapping(60);
 
+        // #2056: creation was manual-only while pruning was already scheduled.
+        // 02:00 is before maintenance:generate-due (03:00) and the 05:00 prune;
+        // the command also takes a Cache::lock() so a manual run cannot race
+        // it, and writes to the `scheduled/` subdirectory the leftover sweep
+        // never globs. 120 minutes is short of the daily interval, so a crashed
+        // run still releases the schedule lock before the next night.
+        $schedule->command('backup:create')->dailyAt('02:00')->withoutOverlapping(120);
+
         // #1759: a failed import now keeps its sheet for diagnosis; this bounds
         // how long it lives. 05:15 sits between archival cleanup and report
         // generation.
