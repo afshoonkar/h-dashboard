@@ -188,6 +188,10 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
             ->middleware('permission:create_ticket');
         Route::post('/tickets/{ticket}/complete', [TicketController::class, 'complete'])
             ->middleware('permission:manage_unit_tickets');
+        Route::post('/tickets/{ticket}/reject', [TicketController::class, 'reject'])
+            ->middleware('permission:manage_unit_tickets');
+        Route::post('/tickets/{ticket}/forward', [TicketController::class, 'forward'])
+            ->middleware('permission:manage_unit_tickets');
     });
 
     // Ticket Comments — reads: ability:tickets:read (Issue #690)
