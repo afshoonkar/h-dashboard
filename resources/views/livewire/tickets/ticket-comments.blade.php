@@ -12,9 +12,8 @@ use Livewire\WithPagination;
  */
 return new class extends Component
 {
-    use WithPagination;
-
     use \Mary\Traits\Toast;
+    use WithPagination;
 
     /**
      * #2072: roots are paginated 20 per page (API parity,
@@ -216,12 +215,17 @@ return new class extends Component
 
         // #1521: `body` is the single source of truth; the thread renders it
         // escaped. `body_html` is retired and no longer mass-assigned.
-        TicketComment::create([
-            'ticket_id' => $ticket->id,
-            'user_id' => auth()->id(),
-            'parent_id' => null,
-            'body' => $this->body,
-        ]);
+        // #2284: a closed ticket is immutable — same locked guard as the API.
+        if (! $this->writeOnOpenTicket($ticket, 'body', function () use ($ticket): void {
+            TicketComment::create([
+                'ticket_id' => $ticket->id,
+                'user_id' => auth()->id(),
+                'parent_id' => null,
+                'body' => $this->body,
+            ]);
+        })) {
+            return;
+        }
 
         $this->body = '';
         // #2072: the new root is the newest comment, so it lands on page 1 of
@@ -280,12 +284,18 @@ return new class extends Component
             return;
         }
 
-        TicketComment::create([
-            'ticket_id' => $ticket->id,
-            'user_id' => auth()->id(),
-            'parent_id' => $parent->id,
-            'body' => $this->replyBody,
-        ]);
+        // #2284: closed tickets refuse replies too — the same locked guard
+        // the root-comment writer and the API use.
+        if (! $this->writeOnOpenTicket($ticket, 'replyBody', function () use ($ticket, $parent): void {
+            TicketComment::create([
+                'ticket_id' => $ticket->id,
+                'user_id' => auth()->id(),
+                'parent_id' => $parent->id,
+                'body' => $this->replyBody,
+            ]);
+        })) {
+            return;
+        }
 
         // #2107: replies render oldest-first and are capped at `replyLimit`
         // per parent, so a reply appended to a parent already at the cap lands
@@ -337,9 +347,18 @@ return new class extends Component
         $comment = $this->findTicketComment($this->editCommentId);
         $this->authorize('update', $comment);
 
-        $comment->update([
-            'body' => $this->editBody,
-        ]);
+        $ticket = $this->accessibleThreadTicket();
+        if (! $ticket) {
+            return;
+        }
+
+        if (! $this->writeOnOpenTicket($ticket, 'editBody', function () use ($comment): void {
+            $comment->update([
+                'body' => $this->editBody,
+            ]);
+        })) {
+            return;
+        }
 
         $this->editing = false;
         $this->editCommentId = null;
@@ -358,7 +377,17 @@ return new class extends Component
         $comment = $this->findTicketComment($commentId);
         $this->authorize('delete', $comment);
 
-        $comment->deleteWithReplies();
+        $ticket = $this->accessibleThreadTicket();
+        if (! $ticket) {
+            return;
+        }
+
+        if (! $this->writeOnOpenTicket($ticket, 'body', function () use ($comment): void {
+            $comment->deleteWithReplies();
+        })) {
+            return;
+        }
+
         $this->refreshComments();
 
         // #2072: deleting the last root on the open page must not leave the
@@ -418,6 +447,46 @@ return new class extends Component
         }
 
         return $depth;
+    }
+
+    /**
+     * #2284: run a comment write under the same locked closed-ticket guard
+     * every API/ticket/attachment write uses (#929/#1633/#2140). The row lock
+     * and the write share one transaction so a concurrent complete()/reject()
+     * cannot land between the check and the mutation.
+     *
+     * @param  callable(): void  $write
+     */
+    private function writeOnOpenTicket(Ticket $ticket, string $errorField, callable $write): bool
+    {
+        $outcome = \Illuminate\Support\Facades\DB::transaction(function () use ($ticket, $write): string {
+            $row = \App\Services\TicketTransitionService::lockTicket($ticket->id);
+
+            if ($row === null) {
+                return 'missing';
+            }
+
+            if (\App\Services\TicketTransitionService::isClosed($row)) {
+                return 'closed';
+            }
+
+            $write();
+
+            return 'ok';
+        });
+
+        if ($outcome === 'ok') {
+            return true;
+        }
+
+        $this->addError(
+            $errorField,
+            $outcome === 'closed'
+                ? 'تیکت بسته است و امکان ثبت تغییر وجود ندارد.'
+                : 'تیکت یافت نشد.',
+        );
+
+        return false;
     }
 
     /**
