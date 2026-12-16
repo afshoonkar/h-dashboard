@@ -13,6 +13,7 @@ use App\Models\TicketCommentReaction;
 use App\Models\User;
 use App\Rules\PerPage;
 use App\Rules\StrictInteger;
+use App\Services\TicketTransitionService;
 use App\Support\ActorLabel;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
@@ -154,14 +155,32 @@ class TicketCommentController extends Controller
         $bodyHtml = $this->processMarkdown($validated['body']);
         $mentions = $this->extractMentions($validated['body'], $accessibleIds);
 
-        $comment = TicketComment::create([
-            'ticket_id' => $ticket->id,
-            'user_id' => $request->user()->id,
-            'parent_id' => $validated['parent_id'] ?? null,
-            'body' => $validated['body'],
-            'body_html' => $bodyHtml,
-            'is_system' => false,
-        ]);
+        // #2284: the closed-ticket lock every ticket/attachment write carries
+        // (#929/#1633/#2140) applies to comments too. The guard and the insert
+        // share one transaction on the locked row, so a concurrent complete()
+        // or reject() cannot slip between the check and the write.
+        $outcome = DB::transaction(function () use ($ticket, $request, $validated, $bodyHtml): JsonResponse|TicketComment {
+            $closed = $this->lockedClosedTicketResponse($ticket);
+
+            if ($closed !== null) {
+                return $closed;
+            }
+
+            return TicketComment::create([
+                'ticket_id' => $ticket->id,
+                'user_id' => $request->user()->id,
+                'parent_id' => $validated['parent_id'] ?? null,
+                'body' => $validated['body'],
+                'body_html' => $bodyHtml,
+                'is_system' => false,
+            ]);
+        });
+
+        if ($outcome instanceof JsonResponse) {
+            return $outcome;
+        }
+
+        $comment = $outcome;
 
         // Notify mentioned users
         if (! empty($mentions)) {
@@ -219,22 +238,38 @@ class TicketCommentController extends Controller
             return response()->json(['message' => 'Comment not accessible.'], 403);
         }
 
-        if (! $comment->canBeEditedBy($request->user())) {
-            return response()->json(['message' => 'Cannot edit this comment.'], 403);
-        }
-
         $validated = $request->validate([
             'body' => 'required|string|max:10000',
         ]);
 
-        $comment->update([
-            'body' => $validated['body'],
-            'body_html' => $this->processMarkdown($validated['body']),
-        ]);
+        // #2284: closed tickets reject comment edits before the author window
+        // is even considered — the row lock and the write are one transaction.
+        $outcome = DB::transaction(function () use ($ticket, $comment, $request, $validated): JsonResponse|TicketComment {
+            $closed = $this->lockedClosedTicketResponse($ticket);
+
+            if ($closed !== null) {
+                return $closed;
+            }
+
+            if (! $comment->canBeEditedBy($request->user())) {
+                return response()->json(['message' => 'Cannot edit this comment.'], 403);
+            }
+
+            $comment->update([
+                'body' => $validated['body'],
+                'body_html' => $this->processMarkdown($validated['body']),
+            ]);
+
+            return $comment;
+        });
+
+        if ($outcome instanceof JsonResponse) {
+            return $outcome;
+        }
 
         return response()->json([
             'success' => true,
-            'data' => new TicketCommentResource($comment->fresh()->load([
+            'data' => new TicketCommentResource($outcome->fresh()->load([
                 'user' => fn ($q) => ActorLabel::eagerLoadActor($q),
                 'reactions',
             ])),
@@ -252,11 +287,27 @@ class TicketCommentController extends Controller
             return response()->json(['message' => 'Comment not accessible.'], 403);
         }
 
-        if (! $comment->canBeDeletedBy($request->user())) {
-            return response()->json(['message' => 'Cannot delete this comment.'], 403);
-        }
+        // #2284: deleting a comment (and its subtree) is a write on the ticket
+        // and must honour the same locked closed-ticket guard (#929/#1633).
+        $outcome = DB::transaction(function () use ($ticket, $comment, $request): JsonResponse|true {
+            $closed = $this->lockedClosedTicketResponse($ticket);
 
-        $comment->deleteWithReplies();
+            if ($closed !== null) {
+                return $closed;
+            }
+
+            if (! $comment->canBeDeletedBy($request->user())) {
+                return response()->json(['message' => 'Cannot delete this comment.'], 403);
+            }
+
+            $comment->deleteWithReplies();
+
+            return true;
+        });
+
+        if ($outcome instanceof JsonResponse) {
+            return $outcome;
+        }
 
         return response()->json(['success' => true]);
     }
@@ -276,11 +327,26 @@ class TicketCommentController extends Controller
             'reaction' => 'required|string|in:+1,-1,heart,tada,rocket,eyes',
         ]);
 
-        $reaction = TicketCommentReaction::firstOrCreate([
-            'comment_id' => $comment->id,
-            'user_id' => $request->user()->id,
-            'reaction' => $validated['reaction'],
-        ]);
+        // #2284: a reaction is a write on the ticket — same locked closed guard.
+        $outcome = DB::transaction(function () use ($ticket, $comment, $validated, $request): JsonResponse|TicketCommentReaction {
+            $closed = $this->lockedClosedTicketResponse($ticket);
+
+            if ($closed !== null) {
+                return $closed;
+            }
+
+            return TicketCommentReaction::firstOrCreate([
+                'comment_id' => $comment->id,
+                'user_id' => $request->user()->id,
+                'reaction' => $validated['reaction'],
+            ]);
+        });
+
+        if ($outcome instanceof JsonResponse) {
+            return $outcome;
+        }
+
+        $reaction = $outcome;
 
         // Notify comment author (batched - could be improved with a job)
         if ($comment->user_id !== $request->user()->id) {
@@ -308,11 +374,26 @@ class TicketCommentController extends Controller
             'reaction' => 'required|string|in:+1,-1,heart,tada,rocket,eyes',
         ]);
 
-        TicketCommentReaction::where([
-            'comment_id' => $comment->id,
-            'user_id' => $request->user()->id,
-            'reaction' => $validated['reaction'],
-        ])->delete();
+        // #2284: removing a reaction is likewise blocked once the ticket closes.
+        $outcome = DB::transaction(function () use ($ticket, $comment, $validated, $request): JsonResponse|true {
+            $closed = $this->lockedClosedTicketResponse($ticket);
+
+            if ($closed !== null) {
+                return $closed;
+            }
+
+            TicketCommentReaction::where([
+                'comment_id' => $comment->id,
+                'user_id' => $request->user()->id,
+                'reaction' => $validated['reaction'],
+            ])->delete();
+
+            return true;
+        });
+
+        if ($outcome instanceof JsonResponse) {
+            return $outcome;
+        }
 
         return response()->json(['success' => true]);
     }
@@ -371,6 +452,27 @@ class TicketCommentController extends Controller
         );
 
         return (int) ($depth->max_depth ?? 0);
+    }
+
+    /**
+     * #2284: the locked closed-ticket guard shared by every comment/reaction
+     * write. Must be called inside a transaction; the same `FOR UPDATE` row
+     * lock and `TicketTransitionService::isClosed()` definition every ticket
+     * and attachment write uses (#929/#1633/#2140).
+     */
+    private function lockedClosedTicketResponse(Ticket $ticket): ?JsonResponse
+    {
+        $row = TicketTransitionService::lockTicket($ticket->id);
+
+        if ($row === null) {
+            return response()->json(['message' => 'Ticket no longer exists.'], 422);
+        }
+
+        if (TicketTransitionService::isClosed($row)) {
+            return response()->json(['message' => 'Closed tickets cannot be edited.'], 422);
+        }
+
+        return null;
     }
 
     /**
