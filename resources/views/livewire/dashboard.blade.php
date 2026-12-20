@@ -18,6 +18,15 @@ return new class extends Component
     /** Days covered by the ticket trend chart — one definition shared with /api/reports (#736). */
     private const TICKET_CHART_DAYS = 30;
 
+    /**
+     * Per-request copy of AccessService::accessibleUnitIds() resolved by
+     * loadStats(). Private (never serialised), so the new analytics computed
+     * properties reuse the same scope without paying another version read.
+     *
+     * @var array<int>|null
+     */
+    private ?array $dashboardAccessibleIds = null;
+
     public int $totalUsers = 0;
 
     public int $totalPersons = 0;
@@ -76,6 +85,7 @@ return new class extends Component
     {
         $ticketsEnabled = \App\Support\Features::ticketsEnabled();
         $accessibleIds = app(AccessService::class)->accessibleUnitIds();
+        $this->dashboardAccessibleIds = $accessibleIds;
         $this->emptyScope = $accessibleIds === [];
         $scopeKey = \App\Support\ScopeCacheKey::hash($accessibleIds);
         $userId = auth()->id();
@@ -406,6 +416,26 @@ return new class extends Component
     }
 
     /**
+     * Scope for the dashboard analytics computed properties.
+     *
+     * `loadStats()` resolves AccessService::accessibleUnitIds() during mount
+     * and refresh; reusing that value here keeps a single access resolution
+     * per dashboard render (AccessServiceMemoizationTest pins the count).
+     * A Livewire update that does not call loadStats falls back to the same
+     * authoritative AccessService method, never to an unrestricted query.
+     *
+     * @return array<int>
+     */
+    private function dashboardAccessibleUnitIds(): array
+    {
+        if ($this->dashboardAccessibleIds === null) {
+            $this->dashboardAccessibleIds = app(AccessService::class)->accessibleUnitIds();
+        }
+
+        return $this->dashboardAccessibleIds;
+    }
+
+    /**
      * HR summary analytics for the main dashboard (#2417).
      *
      * Permission-gated here as well as in Blade: a caller without
@@ -436,7 +466,7 @@ return new class extends Component
             return [];
         }
 
-        $accessibleIds = app(AccessService::class)->accessibleUnitIds();
+        $accessibleIds = $this->dashboardAccessibleUnitIds();
         $scopeKey = \App\Support\ScopeCacheKey::hash($accessibleIds);
 
         return app(\App\Services\CacheInvalidationServiceInterface::class)->remember(
@@ -599,12 +629,12 @@ return new class extends Component
      */
     public function getOrgStructureDataProperty(): array
     {
-        $accessibleIds = app(AccessService::class)->accessibleUnitIds();
+        $accessibleIds = $this->dashboardAccessibleUnitIds();
         $scopeKey = \App\Support\ScopeCacheKey::hash($accessibleIds);
         $canViewHr = (bool) auth()->user()?->can('view_hr_dashboard');
 
         return app(\App\Services\CacheInvalidationServiceInterface::class)->remember(
-            'unit_hierarchy',
+            'hr_stats',
             $scopeKey,
             function () use ($accessibleIds) {
                 if ($accessibleIds === []) {
