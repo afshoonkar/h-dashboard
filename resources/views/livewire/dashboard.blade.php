@@ -404,6 +404,286 @@ return new class extends Component
             'cache' => $cache,
         ];
     }
+
+    /**
+     * HR summary analytics for the main dashboard (#2417).
+     *
+     * Permission-gated here as well as in Blade: a caller without
+     * `view_hr_dashboard` gets an empty array and no query runs, so no HR
+     * aggregate can end up in an inert payload or a Livewire snapshot.
+     * Every aggregate is limited to the caller's accessible units; an empty
+     * scope returns the empty shape instead of an unrestricted query.
+     * Aggregate-only: no person names, national codes or individual rows.
+     *
+     * @return array{
+     *     total: int,
+     *     active: int,
+     *     inactive: int,
+     *     retired: int,
+     *     totalUnits: int,
+     *     coveredUnits: int,
+     *     vacantUnits: int,
+     *     byStatus: list<array{name: string, total: int}>,
+     *     byEstekhdam: list<array{name: string, total: int}>,
+     *     byTahsil: list<array{name: string, total: int}>,
+     *     byUnit: list<array{name: string, total: int}>,
+     *     byCoverage: list<array{name: string, total: int}>
+     * }|array{}
+     */
+    public function getHrAnalyticsProperty(): array
+    {
+        if (! auth()->user()?->can('view_hr_dashboard')) {
+            return [];
+        }
+
+        $accessibleIds = app(AccessService::class)->accessibleUnitIds();
+        $scopeKey = \App\Support\ScopeCacheKey::hash($accessibleIds);
+
+        return app(\App\Services\CacheInvalidationServiceInterface::class)->remember(
+            'hr_stats',
+            $scopeKey,
+            function () use ($accessibleIds) {
+                if ($accessibleIds === []) {
+                    return [
+                        'total' => 0,
+                        'active' => 0,
+                        'inactive' => 0,
+                        'retired' => 0,
+                        'totalUnits' => 0,
+                        'coveredUnits' => 0,
+                        'vacantUnits' => 0,
+                        'byStatus' => [],
+                        'byEstekhdam' => [],
+                        'byTahsil' => [],
+                        'byUnit' => [],
+                        'byCoverage' => [],
+                    ];
+                }
+
+                // The single IN list is safe: accessibleUnitIds() is the
+                // authoritative, fail-closed scope from AccessService.
+                $idList = implode(',', array_fill(0, count($accessibleIds), '?'));
+
+                $statusRow = DB::selectOne("
+                    SELECT
+                        COUNT(*) AS total,
+                        COUNT(*) FILTER (WHERE status = 'active') AS active,
+                        COUNT(*) FILTER (WHERE status = 'inactive') AS inactive,
+                        COUNT(*) FILTER (WHERE status = 'retired') AS retired
+                    FROM persons WHERE u_id IN ({$idList})
+                ", $accessibleIds);
+
+                $coverageRow = DB::selectOne("
+                    SELECT
+                        COUNT(*) AS total_units,
+                        COUNT(*) FILTER (
+                            WHERE EXISTS (SELECT 1 FROM persons p WHERE p.u_id = units.id)
+                        ) AS covered_units
+                    FROM units WHERE id IN ({$idList})
+                ", $accessibleIds);
+
+                $total = (int) ($statusRow->total ?? 0);
+                $active = (int) ($statusRow->active ?? 0);
+                $inactive = (int) ($statusRow->inactive ?? 0);
+                $retired = (int) ($statusRow->retired ?? 0);
+                $totalUnits = (int) ($coverageRow->total_units ?? 0);
+                $coveredUnits = (int) ($coverageRow->covered_units ?? 0);
+                $vacantUnits = max(0, $totalUnits - $coveredUnits);
+
+                $byStatus = [];
+                foreach ([
+                    'active' => ['فعال', $active],
+                    'inactive' => ['غیرفعال', $inactive],
+                    'retired' => ['بازنشسته', $retired],
+                ] as [$label, $count]) {
+                    if ($count > 0) {
+                        $byStatus[] = ['name' => $label, 'total' => $count];
+                    }
+                }
+
+                $estekhdamRows = DB::table('persons')
+                    ->join('estekhdams', 'persons.e_id', '=', 'estekhdams.id')
+                    ->whereIn('persons.u_id', $accessibleIds)
+                    ->selectRaw('estekhdams.name AS name, COUNT(*) AS total')
+                    ->groupBy('estekhdams.id', 'estekhdams.name')
+                    ->orderByDesc('total')
+                    ->orderBy('estekhdams.name')
+                    ->get();
+                $byEstekhdam = [];
+                foreach ($estekhdamRows as $row) {
+                    $byEstekhdam[] = [
+                        'name' => (string) $row->name,
+                        'total' => (int) $row->total,
+                    ];
+                }
+
+                $tahsilRows = DB::table('persons')
+                    ->join('tahsils', 'persons.t_id', '=', 'tahsils.id')
+                    ->whereIn('persons.u_id', $accessibleIds)
+                    ->selectRaw('tahsils.name AS name, COUNT(*) AS total')
+                    ->groupBy('tahsils.id', 'tahsils.name')
+                    ->orderByDesc('total')
+                    ->orderBy('tahsils.name')
+                    ->get();
+                $byTahsil = [];
+                foreach ($tahsilRows as $row) {
+                    $byTahsil[] = [
+                        'name' => (string) $row->name,
+                        'total' => (int) $row->total,
+                    ];
+                }
+
+                // Bounded category count for a large org tree: top ten units
+                // by headcount; each tooltip still carries the full unit name
+                // and exact count.
+                $unitRows = DB::table('persons')
+                    ->join('units', 'persons.u_id', '=', 'units.id')
+                    ->whereIn('persons.u_id', $accessibleIds)
+                    ->selectRaw('units.name AS name, COUNT(*) AS total')
+                    ->groupBy('units.id', 'units.name')
+                    ->orderByDesc('total')
+                    ->orderBy('units.name')
+                    ->limit(10)
+                    ->get();
+                $byUnit = [];
+                foreach ($unitRows as $row) {
+                    $byUnit[] = [
+                        'name' => (string) $row->name,
+                        'total' => (int) $row->total,
+                    ];
+                }
+
+                $byCoverage = [];
+                if ($totalUnits > 0) {
+                    if ($coveredUnits > 0) {
+                        $byCoverage[] = ['name' => 'دارای پرسنل', 'total' => $coveredUnits];
+                    }
+                    if ($vacantUnits > 0) {
+                        $byCoverage[] = ['name' => 'بدون پرسنل', 'total' => $vacantUnits];
+                    }
+                }
+
+                return [
+                    'total' => $total,
+                    'active' => $active,
+                    'inactive' => $inactive,
+                    'retired' => $retired,
+                    'totalUnits' => $totalUnits,
+                    'coveredUnits' => $coveredUnits,
+                    'vacantUnits' => $vacantUnits,
+                    'byStatus' => $byStatus,
+                    'byEstekhdam' => $byEstekhdam,
+                    'byTahsil' => $byTahsil,
+                    'byUnit' => $byUnit,
+                    'byCoverage' => $byCoverage,
+                ];
+            },
+            5,
+            ['segment' => 'dashboard_hr', 'can_view_hr' => true]
+        );
+    }
+
+    /**
+     * Organization structure analytics for the main dashboard (#2417).
+     *
+     * Unit-level only: counts by real UnitType name and by hierarchy depth
+     * derived from the real `units.parent_id` relation. It never reads
+     * person rows, so it is safe for users without `view_hr_dashboard`.
+     * Always limited to accessible units; empty scope returns an empty shape.
+     *
+     * @return array{
+     *     totalUnits: int,
+     *     byType: list<array{name: string, total: int}>,
+     *     byDepth: list<array{name: string, total: int}>
+     * }
+     */
+    public function getOrgStructureDataProperty(): array
+    {
+        $accessibleIds = app(AccessService::class)->accessibleUnitIds();
+        $scopeKey = \App\Support\ScopeCacheKey::hash($accessibleIds);
+        $canViewHr = (bool) auth()->user()?->can('view_hr_dashboard');
+
+        return app(\App\Services\CacheInvalidationServiceInterface::class)->remember(
+            'unit_hierarchy',
+            $scopeKey,
+            function () use ($accessibleIds) {
+                if ($accessibleIds === []) {
+                    return ['totalUnits' => 0, 'byType' => [], 'byDepth' => []];
+                }
+
+                $idList = implode(',', array_fill(0, count($accessibleIds), '?'));
+                $totalRow = DB::selectOne(
+                    "SELECT COUNT(*) AS total FROM units WHERE id IN ({$idList})",
+                    $accessibleIds
+                );
+                $totalUnits = (int) ($totalRow->total ?? 0);
+
+                $typeRows = DB::select("
+                    SELECT COALESCE(unit_types.name, 'بدون نوع') AS name, COUNT(*) AS total
+                    FROM units
+                    LEFT JOIN unit_types ON units.unit_type_id = unit_types.id
+                    WHERE units.id IN ({$idList})
+                    GROUP BY unit_types.id, unit_types.name
+                    ORDER BY total DESC, name ASC
+                ", $accessibleIds);
+
+                $byType = [];
+                foreach ($typeRows as $row) {
+                    $byType[] = [
+                        'name' => (string) $row->name,
+                        'total' => (int) $row->total,
+                    ];
+                }
+
+                // Depth is relative to the accessible scope's roots: a unit is
+                // level 1 when its parent is null or outside the scope. The
+                // path array cuts a parent_id cycle the same way the rest of
+                // the app treats cycles as a bounded worst case.
+                $depthRows = DB::select("
+                    WITH RECURSIVE scope AS (
+                        SELECT id, parent_id FROM units WHERE id IN ({$idList})
+                    ),
+                    roots AS (
+                        SELECT s.id, 0 AS depth
+                        FROM scope s
+                        LEFT JOIN scope p ON p.id = s.parent_id
+                        WHERE p.id IS NULL
+                    ),
+                    tree AS (
+                        SELECT s.id, 0 AS depth, ARRAY[s.id] AS path
+                        FROM scope s
+                        WHERE s.id IN (SELECT id FROM roots)
+                        UNION ALL
+                        SELECT s.id, t.depth + 1, t.path || s.id
+                        FROM scope s
+                        JOIN tree t ON s.parent_id = t.id
+                        WHERE NOT (s.id = ANY(t.path))
+                          AND t.depth < 100
+                    )
+                    SELECT depth, COUNT(*) AS total
+                    FROM tree
+                    GROUP BY depth
+                    ORDER BY depth ASC
+                ", $accessibleIds);
+
+                $byDepth = [];
+                foreach ($depthRows as $row) {
+                    $byDepth[] = [
+                        'name' => 'سطح '.((int) $row->depth + 1),
+                        'total' => (int) $row->total,
+                    ];
+                }
+
+                return [
+                    'totalUnits' => $totalUnits,
+                    'byType' => $byType,
+                    'byDepth' => $byDepth,
+                ];
+            },
+            5,
+            ['segment' => 'dashboard_org', 'can_view_hr' => $canViewHr]
+        );
+    }
 }; ?>
 @php
     $ticketsEnabled = \App\Support\Features::ticketsEnabled();
@@ -538,6 +818,174 @@ return new class extends Component
         </x-card>
     </div>
     @endif
+
+    {{-- #2417: inert analytics payload. The HR key is built only for holders
+         of view_hr_dashboard; for everyone else it never enters the DOM or
+         the component snapshot. Org statistics are unit-level and scoped. --}}
+    @php
+        $orgAnalytics = $this->orgStructureData;
+        $hrAnalytics = auth()->user()?->can('view_hr_dashboard') ? $this->hrAnalytics : null;
+        $analyticsPayload = ['org' => $orgAnalytics];
+        if ($hrAnalytics !== null) {
+            $analyticsPayload['hr'] = $hrAnalytics;
+        }
+    @endphp
+    <script type="application/json" nonce="{{ Vite::cspNonce() }}" id="dashboard-analytics-data">@json($analyticsPayload)</script>
+
+    @can('view_hr_dashboard')
+    <section class="mb-6" aria-labelledby="dashboard-hr-heading">
+        <div class="flex items-center justify-between mb-3">
+            <h2 id="dashboard-hr-heading" class="font-bold text-base flex items-center gap-2">
+                <x-icon name="o-user-group" class="w-5 h-5 text-secondary" />
+                منابع انسانی
+            </h2>
+            <a href="/hr-dashboard" class="text-xs text-primary hover:underline" wire:navigate>تحلیل تفصیلی ←</a>
+        </div>
+
+        @if(($hrAnalytics['total'] ?? 0) === 0 && ($hrAnalytics['totalUnits'] ?? 0) === 0)
+            <x-card shadow>
+                <div class="flex flex-col items-center justify-center py-8 text-base-content/40 text-xs gap-2">
+                    <x-icon name="o-user-group" class="w-8 h-8" />
+                    <span>داده‌ای برای نمایش وجود ندارد</span>
+                </div>
+            </x-card>
+        @else
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+                <x-card shadow>
+                    <h3 class="font-bold text-sm mb-4 flex items-center gap-2">
+                        <x-icon name="o-chart-pie" class="w-5 h-5 text-success" />
+                        وضعیت پرسنل
+                    </h3>
+                    @if(! empty($hrAnalytics['byStatus']))
+                        <div id="dashboardHrStatusChart" wire:ignore class="h-[250px]"></div>
+                    @else
+                        <div class="flex flex-col items-center justify-center py-8 text-base-content/40 text-xs gap-2">
+                            <x-icon name="o-chart-pie" class="w-7 h-7" />
+                            <span>داده‌ای برای نمایش وجود ندارد</span>
+                        </div>
+                    @endif
+                </x-card>
+
+                <x-card shadow>
+                    <h3 class="font-bold text-sm mb-4 flex items-center gap-2">
+                        <x-icon name="o-chart-pie" class="w-5 h-5 text-info" />
+                        نوع استخدام
+                    </h3>
+                    @if(! empty($hrAnalytics['byEstekhdam']))
+                        <div id="dashboardHrEstekhdamChart" wire:ignore class="h-[250px]"></div>
+                    @else
+                        <div class="flex flex-col items-center justify-center py-8 text-base-content/40 text-xs gap-2">
+                            <x-icon name="o-chart-pie" class="w-7 h-7" />
+                            <span>داده‌ای برای نمایش وجود ندارد</span>
+                        </div>
+                    @endif
+                </x-card>
+
+                <x-card shadow>
+                    <h3 class="font-bold text-sm mb-4 flex items-center gap-2">
+                        <x-icon name="o-chart-pie" class="w-5 h-5 text-warning" />
+                        پوشش نیروی انسانی
+                    </h3>
+                    @if(! empty($hrAnalytics['byCoverage']))
+                        <div id="dashboardHrCoverageChart" wire:ignore class="h-[220px]"></div>
+                        <p class="text-[11px] text-base-content/60 text-center mt-2">
+                            {{ number_format($hrAnalytics['coveredUnits'] ?? 0) }} از {{ number_format($hrAnalytics['totalUnits'] ?? 0) }} واحد دارای پرسنل
+                            — {{ number_format($hrAnalytics['vacantUnits'] ?? 0) }} واحد بدون پرسنل
+                        </p>
+                    @else
+                        <div class="flex flex-col items-center justify-center py-8 text-base-content/40 text-xs gap-2">
+                            <x-icon name="o-chart-pie" class="w-7 h-7" />
+                            <span>داده‌ای برای نمایش وجود ندارد</span>
+                        </div>
+                    @endif
+                </x-card>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <x-card shadow>
+                    <h3 class="font-bold text-sm mb-4 flex items-center gap-2">
+                        <x-icon name="o-chart-bar" class="w-5 h-5 text-primary" />
+                        تحصیلات
+                    </h3>
+                    @if(! empty($hrAnalytics['byTahsil']))
+                        <div id="dashboardHrTahsilChart" wire:ignore class="w-full min-h-[220px]"></div>
+                    @else
+                        <div class="flex flex-col items-center justify-center py-8 text-base-content/40 text-xs gap-2">
+                            <x-icon name="o-chart-bar" class="w-7 h-7" />
+                            <span>داده‌ای برای نمایش وجود ندارد</span>
+                        </div>
+                    @endif
+                </x-card>
+
+                <x-card shadow>
+                    <h3 class="font-bold text-sm mb-4 flex items-center gap-2">
+                        <x-icon name="o-chart-bar" class="w-5 h-5 text-accent" />
+                        پرسنل به تفکیک واحد
+                        <span class="text-[10px] font-normal text-base-content/50">(حداکثر ۱۰ واحد)</span>
+                    </h3>
+                    @if(! empty($hrAnalytics['byUnit']))
+                        <div id="dashboardHrByUnitChart" wire:ignore class="w-full min-h-[220px]"></div>
+                    @else
+                        <div class="flex flex-col items-center justify-center py-8 text-base-content/40 text-xs gap-2">
+                            <x-icon name="o-chart-bar" class="w-7 h-7" />
+                            <span>داده‌ای برای نمایش وجود ندارد</span>
+                        </div>
+                    @endif
+                </x-card>
+            </div>
+        @endif
+    </section>
+    @endcan
+
+    <section class="mb-6" aria-labelledby="dashboard-org-heading">
+        <div class="flex items-center justify-between mb-3">
+            <h2 id="dashboard-org-heading" class="font-bold text-base flex items-center gap-2">
+                <x-icon name="o-building-office-2" class="w-5 h-5 text-accent" />
+                ساختار سازمانی
+            </h2>
+        </div>
+
+        @if(($orgAnalytics['totalUnits'] ?? 0) === 0)
+            <x-card shadow>
+                <div class="flex flex-col items-center justify-center py-8 text-base-content/40 text-xs gap-2">
+                    <x-icon name="o-building-office-2" class="w-8 h-8" />
+                    <span>داده‌ای برای نمایش وجود ندارد</span>
+                </div>
+            </x-card>
+        @else
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <x-card shadow>
+                    <h3 class="font-bold text-sm mb-4 flex items-center gap-2">
+                        <x-icon name="o-chart-bar" class="w-5 h-5 text-primary" />
+                        تعداد واحدها به تفکیک نوع واحد
+                    </h3>
+                    @if(! empty($orgAnalytics['byType']))
+                        <div id="dashboardOrgTypeChart" wire:ignore class="w-full min-h-[220px]"></div>
+                    @else
+                        <div class="flex flex-col items-center justify-center py-8 text-base-content/40 text-xs gap-2">
+                            <x-icon name="o-chart-bar" class="w-7 h-7" />
+                            <span>داده‌ای برای نمایش وجود ندارد</span>
+                        </div>
+                    @endif
+                </x-card>
+
+                <x-card shadow>
+                    <h3 class="font-bold text-sm mb-4 flex items-center gap-2">
+                        <x-icon name="o-chart-bar" class="w-5 h-5 text-secondary" />
+                        واحدها به تفکیک سطح سازمانی
+                    </h3>
+                    @if(! empty($orgAnalytics['byDepth']))
+                        <div id="dashboardOrgDepthChart" wire:ignore class="w-full min-h-[220px]"></div>
+                    @else
+                        <div class="flex flex-col items-center justify-center py-8 text-base-content/40 text-xs gap-2">
+                            <x-icon name="o-chart-bar" class="w-7 h-7" />
+                            <span>داده‌ای برای نمایش وجود ندارد</span>
+                        </div>
+                    @endif
+                </x-card>
+            </div>
+        @endif
+    </section>
 
     {{-- نمودار پیشرفت وظایف --}}
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">

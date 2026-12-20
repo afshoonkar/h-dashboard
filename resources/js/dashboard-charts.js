@@ -193,6 +193,185 @@ function renderTicketCharts() {
   });
 }
 
+/* ---------------- main dashboard: HR + organization analytics (#2417) ---------------- */
+
+const DASHBOARD_ANALYTICS_COLORS = {
+  light: ['#4f46e5', '#047857', '#0369a1', '#b45309', '#be123c', '#6d28d9'],
+  dark: ['#a78bfa', '#34d399', '#38bdf8', '#fbbf24', '#fb7185', '#c4b5fd'],
+};
+
+/** @type {Record<string, any> | null} */
+let dashboardAnalyticsData = null;
+const analyticsHooksRegistered = new Set();
+
+function analyticsPalette() {
+  const style = getComputedStyle(document.documentElement);
+  const scheme = (style.colorScheme || '').includes('dark') ? 'dark' : 'light';
+  const token = (/** @type {string} */ name, /** @type {string} */ fallback) =>
+    style.getPropertyValue(name).trim() || fallback;
+  return {
+    colors: DASHBOARD_ANALYTICS_COLORS[scheme],
+    text: token('--color-base-content', scheme === 'dark' ? '#d4d4d8' : '#3f3f46'),
+    grid: token('--color-base-300', scheme === 'dark' ? '#3f3f46' : '#e4e4e7'),
+  };
+}
+
+/**
+ * @param {string} id
+ * @param {Array<{ name: string, total: number }> | undefined} rows
+ * @param {{ colors: string[], text: string, grid: string }} palette
+ * @param {string} seriesName
+ */
+function renderDashboardDonut(id, rows, palette, seriesName) {
+  const container = document.getElementById(id);
+  if (!container || typeof Highcharts === 'undefined') {
+    return;
+  }
+  destroyHrChart(id);
+  const list = (rows || []).filter((r) => r.total > 0);
+  if (!list.length) {
+    return;
+  }
+  const data = list.map((r, index) => ({
+    name: r.name,
+    y: r.total,
+    color: palette.colors[index % palette.colors.length],
+  }));
+  Highcharts.chart(container, {
+    chart: { type: 'pie', backgroundColor: 'transparent' },
+    title: { text: null },
+    credits: { enabled: false },
+    tooltip: { style: { color: palette.text } },
+    plotOptions: {
+      pie: {
+        innerSize: '55%',
+        dataLabels: {
+          enabled: true,
+          format: '<b>{point.name}</b>: {point.y}',
+          style: { color: palette.text, textOutline: 'none', fontSize: '11px' },
+        },
+      },
+    },
+    series: [{ name: seriesName, data }],
+  });
+}
+
+/**
+ * @param {string} id
+ * @param {Array<{ name: string, total: number }> | undefined} rows
+ * @param {string} color
+ * @param {{ colors: string[], text: string, grid: string }} palette
+ * @param {string} seriesName
+ */
+function renderDashboardBar(id, rows, color, palette, seriesName) {
+  const container = document.getElementById(id);
+  if (!container || typeof Highcharts === 'undefined') {
+    return;
+  }
+  destroyHrChart(id);
+  const list = rows || [];
+  if (!list.length) {
+    return;
+  }
+  container.style.height = `${Math.max(220, list.length * 26 + 40)}px`;
+  const data = list.map((r) => ({ name: r.name, y: r.total }));
+  Highcharts.chart(container, {
+    chart: { type: 'bar', backgroundColor: 'transparent' },
+    title: { text: '' },
+    xAxis: {
+      type: 'category',
+      labels: { style: { fontSize: '11px', color: palette.text } },
+    },
+    yAxis: {
+      title: { text: 'تعداد', style: { color: palette.text } },
+      labels: { style: { color: palette.text } },
+      gridLineColor: palette.grid,
+      allowDecimals: false,
+      minRange: 1,
+    },
+    legend: { enabled: false },
+    credits: { enabled: false },
+    tooltip: { style: { color: palette.text } },
+    series: [
+      {
+        name: seriesName,
+        data,
+        color,
+        dataLabels: {
+          enabled: true,
+          align: 'left',
+          format: '{y}',
+          // Same explicit label defaults as the HR bar charts (#1530): the
+          // oklch base-content token is not understood by Highcharts'
+          // contrast helper, so any inherited outline turns into a dark smudge.
+          style: {
+            color: palette.text,
+            textOutline: 'none',
+            fontWeight: 'normal',
+            fontSize: '11px',
+          },
+        },
+      },
+    ],
+  });
+}
+
+function paintDashboardAnalytics() {
+  if (!dashboardAnalyticsData) {
+    return;
+  }
+  const palette = analyticsPalette();
+  const data = dashboardAnalyticsData;
+  const org = data.org || {};
+  const hr = data.hr || null;
+
+  if (hr) {
+    renderDashboardDonut('dashboardHrStatusChart', hr.byStatus, palette, 'وضعیت پرسنل');
+    renderDashboardDonut('dashboardHrEstekhdamChart', hr.byEstekhdam, palette, 'نوع استخدام');
+    renderDashboardDonut('dashboardHrCoverageChart', hr.byCoverage, palette, 'پوشش نیروی انسانی');
+    renderDashboardBar('dashboardHrTahsilChart', hr.byTahsil, palette.colors[0], palette, 'تعداد پرسنل');
+    renderDashboardBar('dashboardHrByUnitChart', hr.byUnit, palette.colors[1], palette, 'تعداد پرسنل');
+  }
+
+  renderDashboardBar('dashboardOrgTypeChart', org.byType, palette.colors[2], palette, 'تعداد واحد');
+  renderDashboardBar('dashboardOrgDepthChart', org.byDepth, palette.colors[3], palette, 'تعداد واحد');
+}
+
+function renderDashboardAnalytics() {
+  const block = document.getElementById('dashboard-analytics-data');
+  if (!block) {
+    return;
+  }
+  try {
+    dashboardAnalyticsData = JSON.parse(block.textContent || '{}');
+  } catch {
+    dashboardAnalyticsData = null;
+    return;
+  }
+  waitForHighcharts(paintDashboardAnalytics);
+}
+
+function setupDashboardAnalytics() {
+  const block = document.getElementById('dashboard-analytics-data');
+  if (!block) {
+    return;
+  }
+  renderDashboardAnalytics();
+  const id = block.closest('[wire\\:id]')?.getAttribute('wire:id');
+  if (id && !analyticsHooksRegistered.has(id) && typeof window.Livewire !== 'undefined') {
+    analyticsHooksRegistered.add(id);
+    Livewire.hook('morphed', ({ component: morphed }) => {
+      if (morphed.id === id) {
+        renderDashboardAnalytics();
+      }
+    });
+  }
+  if (!themeListenersRegistered.has('dashboard-analytics')) {
+    themeListenersRegistered.add('dashboard-analytics');
+    window.addEventListener('theme-changed', paintDashboardAnalytics);
+  }
+}
+
 /* ---------------- HR dashboard: bar charts ---------------- */
 
 // Bars need a per-family palette (daisyUI's own `color-scheme` is the same
@@ -396,6 +575,7 @@ export function setupDashboardCharts() {
     }
   }
   setupHrCharts();
+  setupDashboardAnalytics();
 }
 
 document.addEventListener('livewire:init', setupDashboardCharts);
